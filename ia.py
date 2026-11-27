@@ -1,245 +1,277 @@
+import math
+import os
+import queue
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import customtkinter as ctk
-import re
-import wikipedia
-from transformers import pipeline
+from PIL import Image, ImageDraw
 
-#TODO reste à gérer les synonymes _('<')_/.
-#                                /   |
-#                                   / \
+from moteur import Connaissances, Moteur, chercher_wikipedia
 
-# Connaissances de base :
-# bonjour:Bonjour, que puis-je faire pour vous ?
-# au revoir:Au revoir !
-# tu est une ia:une Infinie Alcoolique !
-# ok:Y'a t'il autre chose que je peux faire pour vous ?
-# accord:Y'a t'il autre chose que je peux faire pour vous ?
-# merci:Y'a t'il autre chose que je peux faire pour vous ?
-#
-# Inutiles de base :
-# le la les je tu il elle nous vous ils elles du de des au en d s c l ? !
+RESSOURCES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # fichiers embarqués dans l'exe
+
+# Réponses attendues après chaque question de Lucy ; toute autre saisie est traitée comme une nouvelle question.
+REPONSES_ATTENDUES = {
+    "confirmer": {"oui", "non", "internet"},  # « Ai-je bien répondu ? »
+    "inconnu": {"oui", "non", "internet"},  # « Voulez-vous m'apprendre la réponse ? »
+    "internet": {"oui", "non"},  # « Ai-je bien répondu ? » après Wikipédia
+}
+VEUT_APPRENDRE = {("confirmer", "non"), ("inconnu", "oui"), ("internet", "non")}
+
+PRESENTATION = [
+    "Bonjour ! Je suis Lucy, une assistante qui répond à vos questions.",
+    "Je réponds avec ce que j'ai appris et je peux chercher sur Wikipédia. Si je me trompe, "
+    "donnez-moi la bonne réponse : je la retiendrai.",
+    "Bon à savoir : je ne garde pas le fil de la conversation. Chaque question doit se suffire à elle-même : "
+    "demandez « Quand la Joconde a-t-elle été peinte ? » plutôt que « Quand a-t-elle été peinte ? ».",
+]
+
+# Couleurs (thème clair, thème sombre)
+ACCENT = "#6d5dfc"
+ACCENT_SURVOL = "#5a4ae0"
+FOND = ("#f5f6fa", "#1b1c20")
+BARRE = ("#ffffff", "#24252b")
+BULLE_LUCY = ("#e9ebf2", "#2e3037")
+TEXTE = ("#16171d", "#ececf1")
+DISCRET = ("#6b6f80", "#9a9db0")
+POLICE = "Segoe UI"
+
+
+def dessiner_tete(taille, yeux_ouverts=True, regard=(0, 0), bouche="sourire", decalage=0, marge=0):
+    """Tête de Lucy (avatar, icône), dessinée en grand puis réduite pour des bords lisses.
+    regard : direction des yeux (-1, 0 ou 1 en x et y) ; decalage : flottement vertical dans une marge transparente."""
+    t, m, dy = taille * 4, marge * 4, decalage * 4
+    image = Image.new("RGBA", (t, t + 2 * m), (0, 0, 0, 0))
+    d = ImageDraw.Draw(image)
+    haut = m + dy
+    d.ellipse((0, haut, t - 1, haut + t - 1), fill=ACCENT)
+    ox, oy = regard[0] * 0.09 * t, haut + regard[1] * 0.05 * t
+    for x in (0.35 * t + ox, 0.65 * t + ox):
+        if yeux_ouverts:
+            d.ellipse((x - 0.07 * t, oy + 0.32 * t, x + 0.07 * t, oy + 0.50 * t), fill="white")
+        else:
+            d.rounded_rectangle((x - 0.08 * t, oy + 0.40 * t, x + 0.08 * t, oy + 0.44 * t), radius=0.02 * t, fill="white")
+    if bouche == "o":
+        d.ellipse((0.45 * t, haut + 0.60 * t, 0.55 * t, haut + 0.70 * t), fill="white")
+    else:
+        d.arc((0.32 * t, haut + 0.46 * t, 0.68 * t, haut + 0.74 * t), start=25, end=155, fill="white", width=int(0.045 * t))
+    return image.resize((taille, taille + 2 * marge), Image.LANCZOS)
+
 
 class AppIA(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.geometry("700x700")
-        #self.overrideredirect(True)
-        self.title("IA (Infiniment Analphabète)")
-        self.useless_words = []
-        self.responses = {}
-        self.updateKnowledge()
-        self.last_question = ""
-        self.awaiting = None
-        self.internet_response = ""
-        self.question_mark = False
+        self.geometry("720x760")
+        self.minsize(480, 520)
+        self.title("Lucy, assistante de questions-réponses")
+        self.configure(fg_color=FOND)
+        self.after(250, lambda: self.iconbitmap(str(RESSOURCES / "lucy.ico")))  # CustomTkinter pose sa propre icône vers 200 ms
 
-        # Associer la touchee entrée à l'envoie du message
-        self.bind("<Return>", self.send)
+        self.base = Connaissances()
+        self.moteur = Moteur(self.base)
+        self.derniere_question = ""
+        self.reponse_internet = ""
+        self.attente = None
+        self.occupe = False
+        self.points = None  # bulle « Lucy écrit… »
+        # Un seul fil de travail : les modèles et la base ne sont jamais utilisés en parallèle, et l'interface ne se fige pas.
+        self.travaux = ThreadPoolExecutor(max_workers=1)
+        self.resultats = queue.Queue()
 
-        # Création de l'en-tête
-        self.header = ctk.CTkLabel(self, text="IA (Infiniment Analphabète) ! pour quitter entrez /q", font=("Calibri", 20, "bold"))
-        self.header.pack(pady=10)
+        # En-tête : tête animée, nom, statut
+        entete = ctk.CTkFrame(self, fg_color=BARRE, corner_radius=0)
+        entete.pack(fill="x")
+        self.images_tete = {}  # une image par pose, créée à la première utilisation
+        self.prochain_clin = self.prochain_regard = time.monotonic() + 3
+        self.fin_clin = self.fin_regard = 0
+        self.regard = (0, 0)
+        self.tete = ctk.CTkLabel(entete, text="", image=self.pose(0, True, (0, 0), "sourire"))
+        self.tete.pack(side="left", padx=(18, 12), pady=8)
+        noms = ctk.CTkFrame(entete, fg_color="transparent")
+        noms.pack(side="left")
+        ctk.CTkLabel(noms, text="Lucy", font=(POLICE, 18, "bold"), text_color=TEXTE, height=24).pack(anchor="w")
+        self.statut = ctk.CTkLabel(noms, text="", font=(POLICE, 12), text_color=DISCRET, height=16)
+        self.statut.pack(anchor="w")
 
-        # Création de l'affichage des messages
-        self.chat_history = ctk.CTkTextbox(self, width=480, height=450, state="disabled")
-        self.chat_history.pack(pady=10, padx=10, fill="both", expand=True)
+        # Conversation
+        self.zone = ctk.CTkScrollableFrame(self, fg_color=FOND, corner_radius=0, scrollbar_button_color=FOND,
+                                           scrollbar_button_hover_color=DISCRET)
+        self.zone.pack(fill="both", expand=True)
+        self.mini_tete = ctk.CTkImage(dessiner_tete(64), size=(30, 30))
 
-        # Ajout des couleurs pour le bot et le user
-        self.chat_history.tag_config("user", foreground="blue")
-        self.chat_history.tag_config("bot", foreground="green")
+        # Saisie (jamais désactivée : CustomTkinter y laisserait le texte d'exemple comme vrai contenu)
+        barre = ctk.CTkFrame(self, fg_color=BARRE, corner_radius=0)
+        barre.pack(fill="x")
+        self.entry = ctk.CTkEntry(barre, placeholder_text="Posez votre question…", height=42, corner_radius=21,
+                                  border_width=1, font=(POLICE, 14))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(18, 8), pady=14)
+        self.entry.bind("<Return>", self.send)
+        self.sendButton = ctk.CTkButton(barre, text="Envoyer", width=100, height=42, corner_radius=21, fg_color=ACCENT,
+                                        hover_color=ACCENT_SURVOL, font=(POLICE, 14, "bold"), cursor="hand2", command=self.send)
+        self.sendButton.pack(side="right", padx=(0, 18))
 
-        # Création du champs de saisie
-        self.user_input = ctk.CTkFrame(self)
-        self.user_input.pack(pady=10, padx=10, fill="x")
+        self.protocol("WM_DELETE_WINDOW", self.quitter)
+        self.after(100, self.depiler)
+        self.animer()
+        for phrase in PRESENTATION:
+            self.show_bot(phrase)
+        self.en_fond(self.moteur.charger_modele, lambda _: self.show_bot("Je suis prête, posez-moi une question !"))
 
-        self.entry = ctk.CTkEntry(self.user_input, placeholder_text="Entrez votre texte ici !", width=550)
-        self.entry.pack(padx=5, side="left")
+    # --- Travail en arrière-plan ---
 
-        self.sendButton = ctk.CTkButton(self.user_input, text="Send", cursor="hand2", command=self.send)
-        self.sendButton.pack(side="right")
+    def en_fond(self, fonction, suite, *args):
+        """Lance fonction(*args) hors de l'interface, puis suite(résultat) dans l'interface."""
+        self.occuper(True)
 
+        def tache():
+            try:
+                self.resultats.put((suite, fonction(*args)))
+            except Exception as e:
+                self.resultats.put((self.erreur, e))
 
-    def updateKnowledge(self, addInI=None, addInC=None):
-        """addInI doit être une chaîne de caractère et addInC une liste de deux chaînes: [question,réponse]"""
+        self.travaux.submit(tache)
 
-        # Chargement des variables (lecture du fichier)
-        with open("inutiles.txt", "r") as i:
-                self.useless_words = i.read().split()
+    def depiler(self):
+        # Tkinter ne doit être touché que depuis le fil principal : les résultats passent par une file.
+        while not self.resultats.empty():
+            suite, resultat = self.resultats.get_nowait()
+            self.occuper(False)
+            suite(resultat)
+        self.after(100, self.depiler)
 
-        with open("connaissances.txt", "r") as c:
-            for line in c:
-                self.responses[line.split(":")[0]] = line.split(":")[1]
+    def erreur(self, e):
+        self.show_bot(f"Une erreur est survenue : {e}")
 
-        # Ajout de connaissances dans les variables
-        if addInI != None:
-            self.useless_words.append(addInI)
-        if addInC != None:
-            self.responses[addInC[0]] = addInC[1]
+    def occuper(self, occupe):
+        self.occupe = occupe
+        self.sendButton.configure(state="disabled" if occupe else "normal")
+        self.statut.configure(text="écrit…" if occupe else "en ligne")
+        if self.points:
+            self.points.master.destroy()
+            self.points = None
+        if occupe:
+            self.points = self.bulle("•", "bot")
+            self.animer_points(self.points, 1)
 
-        # Ecriture dans les fichiers
-        with open("inutiles.txt", "w") as i:
-            knowledge = ""
-            for word in self.useless_words:
-                knowledge += " " + word
-            i.write(knowledge)
+    # --- Animations ---
 
-        with open("connaissances.txt", "w") as c:
-            knowledge = ""
-            for question in self.responses.keys():
-                if not self.responses[question].endswith("\n"):
-                    knowledge += question + ":" + self.responses[question].replace(":", "->") + "\n"
-                else:
-                    knowledge += question + ":" + self.responses[question].replace(":", "->")
-            c.write(knowledge)
+    def animer_points(self, etiquette, n):
+        if etiquette is self.points:  # s'arrête dès que la bulle a disparu
+            etiquette.configure(text=" ".join("•" * n))
+            self.after(350, self.animer_points, etiquette, n % 3 + 1)
+
+    def pose(self, decalage, yeux_ouverts, regard, bouche):
+        cle = (decalage, yeux_ouverts, regard, bouche)
+        if cle not in self.images_tete:
+            self.images_tete[cle] = ctk.CTkImage(dessiner_tete(96, yeux_ouverts, regard, bouche, decalage * 2, marge=6),
+                                                 size=(44, 50))
+        return self.images_tete[cle]
+
+    def animer(self):
+        """Repos : flotte lentement, cligne, jette un regard sur le côté. Écrit : flotte plus vite, l'air de réfléchir."""
+        maintenant = time.monotonic()
+        if maintenant > self.prochain_clin:
+            self.fin_clin, self.prochain_clin = maintenant + 0.14, maintenant + random.uniform(2.5, 6)
+        if maintenant > self.prochain_regard:
+            self.regard = (random.choice((-1, 1)), 0)
+            self.fin_regard, self.prochain_regard = maintenant + 0.9, maintenant + random.uniform(4, 8)
+
+        if self.occupe:
+            decalage = round(2 * math.sin(2 * math.pi * maintenant / 0.9))
+            regard, bouche = (round(math.sin(2 * math.pi * maintenant / 1.8)), -1), "o"
+        else:
+            decalage = round(2 * math.sin(2 * math.pi * maintenant / 3.2))
+            regard, bouche = (self.regard if maintenant < self.fin_regard else (0, 0)), "sourire"
+        self.tete.configure(image=self.pose(decalage, maintenant >= self.fin_clin, regard, bouche))
+        self.after(40, self.animer)
+
+    # --- Conversation ---
 
     def send(self, event=None):
-        user_input = self.entry.get().strip()
-        if not "/q" in user_input:
-            if user_input == "":
-                return
+        texte = self.entry.get().strip()
+        if not texte or self.occupe:
+            return
+        if texte == "/q":
+            return self.quitter()
+        self.show_user(texte)
+        reponse = texte.lower()
+        attente, self.attente = self.attente, None
 
-            self.show_user(user_input)
-
-            if self.awaiting == "confirm":
-                if user_input.lower() == "non":
-                    self.show_bot("Dîtes moi donc ce que je dois répondre\n")
-                    self.awaiting = "learn"
-                elif user_input.lower() == "internet":
-                    self.internet_response = self.learn_from_internet(self.last_question)
-                    if self.internet_response not in ["Une erreur est survenue pendant la recherche.\n", "Je n'ai trouvé aucune page correspondante.\n"] and "Le sujet est trop vague. Vous pouvez préciser ?\n" not in self.internet_response:
-                        self.show_bot(self.internet_response)
-                        self.show_bot("Ai je bien répondu ? (oui / non)")
-                        self.awaiting = "internet"
-                    else:
-                        self.show_bot(self.internet_response)
-                        self.awaiting = None
-                        return
-                else:
-                    self.show_bot("D'accord !\n")
-                    self.awaiting = None
-                return
-            
-            elif self.awaiting == "unknown":
-                if user_input.lower() == "oui":
-                    self.show_bot("Dîtes moi donc ce que je dois répondre\n")
-                    self.awaiting = "learn"
-                elif user_input.lower() == "internet":
-                    self.internet_response = self.learn_from_internet(self.last_question)
-                    if self.internet_response not in ["Une erreur est survenue pendant la recherche.\n", "Je n'ai trouvé aucune page correspondante.\n"] and "Le sujet est trop vague. Vous pouvez préciser ?\n" not in self.internet_response:
-                        self.show_bot(self.internet_response)
-                        self.show_bot("Ai je bien répondu ? (oui / non)")
-                        self.awaiting = "internet"
-                    else:
-                        self.show_bot(self.internet_response)
-                        self.awaiting = None
-                        return
-
-                else:
-                    self.show_bot("D'accord !\n")
-                    self.awaiting = None
-                return
-            
-            elif self.awaiting == "internet":
-                if user_input.lower() == "oui":
-                    self.show_bot("D'accord ! J'enregistre donc la réponse !\n")
-                    self.updateKnowledge(addInC=[self.last_question, self.internet_response])
-                    self.awaiting = None
-                else:
-                    self.show_bot("Dîtes moi donc ce que je dois répondre\n")
-                    self.awaiting = "learn"
-                return
-
-            elif self.awaiting == "learn":
-                self.show_bot("Je prends ça en compte !\n")
-                self.updateKnowledge(addInC=[self.last_question, user_input])
-                self.awaiting = None
-                return
-
-            response = self.response(user_input.lower())
-            self.last_question = user_input.lower()
-            self.show_bot(response)
-
-            if response == "Désolé, je ne comprends pas votre demande.\n":
-                self.show_bot("Voulez-vous m'apprendre à répondre à ce type de question ? (oui / non / internet)\n")
-                self.awaiting = "unknown"
+        if attente == "apprendre":
+            self.en_fond(self.base.ajouter, lambda _: self.show_bot("Je prends ça en compte !"), self.derniere_question, texte)
+        elif attente and reponse in REPONSES_ATTENDUES[attente]:
+            if reponse == "internet":
+                self.rechercher()
+            elif attente == "internet" and reponse == "oui":
+                self.en_fond(self.base.ajouter, lambda _: self.show_bot("D'accord, j'enregistre la réponse !"),
+                             self.derniere_question, self.reponse_internet)
+            elif (attente, reponse) in VEUT_APPRENDRE:
+                self.show_bot("Dites-moi donc ce que je dois répondre.")
+                self.attente = "apprendre"
             else:
-                self.show_bot("Ai-je bien répondu ? (oui / non / internet)\n")
-                self.awaiting = "confirm"
+                self.show_bot("D'accord !")
         else:
-            self.updateKnowledge()
-            self.destroy()
+            self.derniere_question = texte
+            self.en_fond(self.moteur.repondre, self.afficher_reponse, texte)
 
-    def response(self, user_input):
-        if "/q" not in user_input: 
-            nbWordsKnown = 0
-            nbWordsKnownMax = 0
-            rightQuestion = ""
-            for knownQuestion in self.responses.keys():
-                for word in re.split(r"[ \'-]", user_input): # pour split selon plusieurs critères
-                    if user_input == knownQuestion: # si la question exacte est déjà connue
-                        return self.responses[knownQuestion]
-                    elif word.strip(".?!,") in knownQuestion: # si on connait à peu près la question # jsp s'il faut mettre "and word.strip(".?!,") not in self.useless_words"
-                        nbWordsKnown+=1
-                if nbWordsKnown > nbWordsKnownMax:
-                    nbWordsKnownMax = nbWordsKnown
-                    rightQuestion = knownQuestion
-                nbWordsKnown = 0
-
-            if rightQuestion != "":
-                return self.responses[rightQuestion]
-            else:
-                return "Désolé, je ne comprends pas votre demande.\n"
+    def afficher_reponse(self, reponse):
+        if reponse is None:
+            self.show_bot("Désolé, je ne connais pas encore la réponse.")
+            self.show_bot("Voulez-vous me l'apprendre ? (oui / non / internet)")
+            self.attente = "inconnu"
         else:
-            self.updateKnowledge()
-            self.destroy()
+            self.show_bot(reponse)
+            self.show_bot("Ai-je bien répondu ? (oui / non / internet)")
+            self.attente = "confirmer"
 
-    def learn_from_internet(self, question):
-        wikipedia.set_lang("fr")
-        self.show_bot(f"Recherche sur Wikipédia pour : {question}...\n")
-        resp = ""
-        try:
-            for word in question.lower().split():
-                if word in ["quel", "quelle", "qui", "quels", "quelles", "où", "quand", "pourquoi", "comment", "?"]:
-                    self.question_mark = True
-            if not self.question_mark:
-                return wikipedia.summary(question, sentences=2, auto_suggest=False)
-            else:
-                return self.precise_answer(question)
-        except wikipedia.DisambiguationError as e:
-            options = ", ".join(e.options[:5])  # Affiche quelques suggestions
-            resp += "Le sujet est trop vague. Vous pouvez préciser ?\n"
-            resp += f"Exemples possibles : {options}\n"
-        except wikipedia.PageError:
-            resp += "Je n'ai trouvé aucune page correspondante.\n"
-        except Exception as e:
-            resp += f"Une erreur est survenue pendant la recherche : {str(e)}\n"
-        return resp
-    
-    def precise_answer(self, question):
-        qa_pipeline = pipeline("question-answering", model="deepset/roberta-base-squad2")
-        for word in question.split():
-            if word not in self.useless_words:
-                key_word = word
-        try:
-            context = wikipedia.summary(key_word, auto_suggest=False)
-        except Exception as e:
-            return f"Erreur lors du résumé pour le mot-clé '{key_word}' : {e}"
-        
-        result = qa_pipeline(question=question, context=context)
-        return result["answer"]
+    def rechercher(self):
+        self.show_bot(f"Je cherche sur Wikipédia : {self.derniere_question}")
+        self.en_fond(chercher_wikipedia, self.afficher_internet, self.derniere_question, self.base)
+
+    def afficher_internet(self, resultat):
+        trouve, texte = resultat
+        self.show_bot(texte)
+        if trouve:
+            self.reponse_internet = texte
+            self.show_bot("Ai-je bien répondu ? (oui / non)")
+            self.attente = "internet"
 
     def show_user(self, text):
-        self.chat_history.configure(state="normal", font=(("Calibri", 18, "normal")))
-        self.chat_history.insert("end", f"Vous: {text}\n", "user")
         self.entry.delete(0, ctk.END)
-        self.chat_history.configure(state="disabled")
+        self.bulle(text, "user")
 
     def show_bot(self, text):
-        if not text.endswith("\n"):
-            text += "\n"
-        self.chat_history.configure(state="normal", font=(("Calibri", 18, "normal")))
-        self.chat_history.insert("end", f"IA: {text}", "bot")
-        self.chat_history.configure(state="disabled")
+        self.bulle(text, "bot")
 
-# Programme principal
-self = AppIA()
-self.mainloop()
+    def bulle(self, texte, auteur):
+        """Ajoute une bulle (Lucy à gauche avec sa tête, vous à droite) et renvoie son texte."""
+        ligne = ctk.CTkFrame(self.zone, fg_color="transparent")
+        ligne.pack(fill="x", padx=12, pady=5)
+        if auteur == "bot":
+            ctk.CTkLabel(ligne, text="", image=self.mini_tete, width=30).pack(side="left", anchor="n", padx=(0, 8))
+            couleurs = {"fg_color": BULLE_LUCY, "text_color": TEXTE}
+        else:
+            couleurs = {"fg_color": ACCENT, "text_color": "white"}
+        etiquette = ctk.CTkLabel(ligne, text=texte, wraplength=430, justify="left", corner_radius=16,
+                                 font=(POLICE, 14), padx=14, pady=9, **couleurs)
+        etiquette.pack(side="left" if auteur == "bot" else "right")
+        self.zone.update_idletasks()
+        self.zone._parent_canvas.yview_moveto(1.0)  # shortcut: attribut interne de CustomTkinter, à revoir s'il change
+        return etiquette
+
+    def quitter(self):
+        # La base est enregistrée à chaque apprentissage : rien à sauvegarder ici.
+        self.travaux.shutdown(wait=False, cancel_futures=True)
+        self.destroy()
+
+
+if __name__ == "__main__":
+    # Exe sans console : stdout/stderr valent None et les barres de progression des modèles planteraient.
+    sys.stdout = sys.stdout or open(os.devnull, "w")
+    sys.stderr = sys.stderr or open(os.devnull, "w")
+    ctk.set_appearance_mode("system")
+    AppIA().mainloop()
